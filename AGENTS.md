@@ -75,26 +75,29 @@ working Swift recipe, and the gotchas learned on the live app.
 
 ## 3. CLI (built: `bin/wechat`)
 
-Swift sources `main.swift`, `alerts.swift`, `send.swift`, `group.swift`, `dispatch.swift` compiled with `make build` (`swiftc -O`) to `bin/wechat`.
+Swift sources `main.swift`, `alerts.swift`, `send.swift`, `group.swift`, `files.swift`, `dispatch.swift` compiled with `make build` (`swiftc -O`) to `bin/wechat`.
 Follow the Go/MCP + CLI pattern of the sibling `whatsapp-agent-tool` and `office-tool`
 projects where it fits; the AX layer itself is Swift. `make check` rebuilds and runs
-`doctor`. Set `WECHAT_DEBUG=1` for AX diagnostics on stderr.
+`doctor`. Step-by-step progress goes to stderr by default with elapsed times; pass
+`--quiet` (or `WECHAT_QUIET=1`) to suppress it, `--verbose` (or `WECHAT_VERBOSE=1`) to force it.
+`--debug` (or `WECHAT_DEBUG=1`) adds sanitized diagnostics. `--staff-count N` (default 2)
+controls how many spreadsheet-sending staff contacts file discovery looks for. Never log message content.
 
 | Command | Behaviour |
 |---|---|
 | `wechat doctor` | JSON: `AXIsProcessTrusted()`, running WeChat process, windows, on-screen state. |
 | `wechat list-chats` | JSON list of chats found by scrolling the sidebar: name, preview, time. |
-| `wechat open <name>` | Select a chat in the sidebar; retry until the compose-box title matches. |
+| `wechat open <name>` | Raise/activate WeChat, scroll the sidebar to the top, then scan older chats until the compose-box title matches; stop scrolling immediately on a match. |
 | `wechat read [--chat <name>] [--days N] [--limit N]` | Scroll-and-merge message history, dedupe by title, filter to the last N days (default 7), JSON out. |
 | `wechat report [--days N]` | Convenience: `read --chat REPORT --days N`. |
 | `wechat files [--chat REPORT] [--out DIR] [file.xlsx ...]` | Find xlsx files mentioned in a chat, copy them from WeChat storage to `DIR` (default `data/report-xlsx`), and read every sheet through `office-tool excel sheets/read`. JSON out with non-empty rows only; pass explicit paths to skip chat discovery. Set `OFFICE_TOOL` to override the binary path. |
-| `wechat people [--chat REPORT] [--days N]` | Derive worker names from spreadsheet filename prefixes in the rolling N-day window (default 7), skipping generic files such as `REPORT-*.xlsx`. JSON list of names. |
-| `wechat staff-files [--chat REPORT] [--days N]` | Delete and recreate `./tmp`, create one folder per discovered worker, copy each worker's spreadsheet files from WeChat storage into `tmp/<WORKER>/`, and emit a JSON manifest with counts, paths, and warnings. Refuses to run outside the project directory or if `./tmp` is a symlink. |
-| `wechat latest-file <worker> [--chat REPORT] [--days N] [--out DIR]` | Find one worker's newest spreadsheet in the rolling N-day window by the date embedded in the filename (with `(n)` duplicate suffix as tie-breaker), copy it to `DIR/<WORKER>` (default `data/latest/<WORKER>`), and emit JSON with fileDate/source/copy paths. Alias: `latest`. |
-| `wechat alert-report [--chat REPORT] [--days N] [--date-days X] [--eta-days Y] [--out DIR]` | Build `DIR/alert_report_<today>.xlsx` from each worker's newest spreadsheet (default `data/alerts`). Rows match `DATE` age == X (default 3) or `ETA` within 0...Y days (default 10); adds reason/metadata columns. Uses `office-tool` for sheet reads/workbook creation. |
+| `wechat people [--chat REPORT] [--days N] [--staff-count N]` | Scan messages from newest backward and stop once the latest spreadsheet from each of N staff contacts is seen (default 2), then derive worker names from filename prefixes in the rolling N-day window (default 7), skipping generic files such as `REPORT-*.xlsx`. JSON list of names. |
+| `wechat staff-files [--chat REPORT] [--days N] [--staff-count N]` | Delete and recreate `./tmp`, create one folder per discovered worker, copy each worker's spreadsheet files from WeChat storage into `tmp/<WORKER>/`, and emit a JSON manifest with counts, paths, and warnings. Refuses to run outside the project directory or if `./tmp` is a symlink. |
+| `wechat latest-file <worker> [--chat REPORT] [--days N] [--staff-count N] [--out DIR]` | Find one worker's newest spreadsheet in the rolling N-day window by the date embedded in the filename (with `(n)` duplicate suffix as tie-breaker), copy it to `DIR/<WORKER>` (default `data/latest/<WORKER>`), and emit JSON with fileDate/source/copy paths. Alias: `latest`. |
+| `wechat alert-report [--chat REPORT] [--days N] [--date-days X] [--eta-days Y] [--staff-count N] [--out DIR]` | Build `DIR/alert_report_<today>.xlsx` from each worker's newest spreadsheet (default `data/alerts`). Scans newest-to-older and stops once `staffCount` (default 2) contacts' latest spreadsheets are seen. Rows match `DATE` age == X (default 3) or `ETA` within 0...Y days (default 10); adds `REASON` codes, a plain-English `WHY_SELECTED` column, and date/ETA metadata. Also writes `alert_report_<today>.txt` with one static English briefing line per matched rule: DATE problems say `⏰ the <GROUP REF> is late by <N> days task is <TASK> should be done by <WHO>`; ETA problems say `🚢 the <GROUP REF> left <N> days to ETA and we still in <TASK> should be done by <WHO>`. Uses `office-tool` for sheet reads/workbook creation. No LLM involved. |
 | `wechat brief [--chat NAME] [--days N] [--limit N] [--out DIR] [--server URL] [--model provider/id] [--all] [--dry-run] [--timeout S]` | Read-only group briefing for `DzCarExporters_Association` (default). Collects who-said-what via AX text + Vision OCR speaker labels, skips voice/media placeholders, sends only unprocessed messages to a local OpenCode server, and writes prompt/messages/briefing/checkpoint under `data/group-briefings/` (gitignored). `--dry-run` never calls AI or updates checkpoint; `--all` ignores the checkpoint. |
-| `wechat send-file <xlsx> --to <chat> [--to <chat> ...] [--confirm] [--dry-run]` | Send one alert-report xlsx as a WeChat file to exact chats. `--dry-run` prints the plan only; real sending requires `--confirm` and exact compose-title verification. |
-| `./alert-and-send.sh [--days N] [--date-days X] [--eta-days Y] [--dry-run | --confirm]` | Wrapper: runs `alert-report` then `send-file` to `SOFIA` and `merhab`. Defaults to dry-run; `--confirm` sends the generated report. |
+| `wechat send-file <xlsx> --to <chat> [--to <chat> ...] [--message TEXT] [--message-file PATH] [--no-message] [--confirm] [--dry-run]` | Send one alert-report xlsx as a WeChat file to exact chats, preceded by the per-row English briefing lines from the companion text. By default it uses the companion `alert_report_<today>.txt` written by `alert-report`; `--message`/`--message-file` override it, `--no-message` disables it. `--dry-run` prints the exact text and plan only; real sending requires `--confirm` and exact compose-title verification. |
+| `./alert-and-send.sh [--days N] [--date-days X] [--eta-days Y] [--staff-count N] [--dry-run | --confirm]` | Wrapper: runs `alert-report` then `send-file` to `SOFIA` and `merhab`. Defaults to dry-run; `--confirm` sends the generated report. |
 
 WeChat 4.x stores received files under
 `~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/<wxid>/msg/file/YYYY-MM/`.
@@ -122,6 +125,11 @@ Conventions:
   off-screen or WeChat is not frontmost.
 - In the message list, **positive** wheel delta scrolls toward older messages, negative toward
   newer (opposite of the sidebar). In the sidebar, negative scrolls toward older chats.
+- `open` first scrolls the sidebar to the top (positive delta) and then scans older chats;
+  it stops immediately when the compose title matches.
+- File discovery starts at the newest message and scans backward, stopping as soon as the
+  latest spreadsheet from `staffCount` contacts has been seen (default 2).
+- Progress/debug logs must contain only counts and identifiers, never captured message content.
 - Idempotent, machine-readable commands; non-zero exit + message on failure.
 - Keep components small; no file should grow past ~800 lines (mirror sibling tools).
 
@@ -169,9 +177,9 @@ then `./bin/wechat staff-files --chat REPORT --days 7` should recreate `tmp/` wi
 folder per worker. `./bin/wechat latest-file AVA --chat REPORT --days 7` should copy
 `AVA-REPORT-2026-11-20(1).xlsx` to `data/latest/AVA/`. For the alert pipeline,
 `./bin/wechat alert-report --chat REPORT --days 7` should create
-`data/alerts/alert_report_<today>.xlsx`, and
+`data/alerts/alert_report_<today>.xlsx` plus a companion `.txt` explanation, and
 `./bin/wechat send-file data/alerts/alert_report_<today>.xlsx --to SOFIA --to merhab --dry-run`
-should print the plan without sending. Never automate sending during tests — the safe
+should print the exact explanation text and plan without sending. Never automate sending during tests — the safe
 target is the self-chat/"File Transfer" only, with user knowledge.
 
 ---

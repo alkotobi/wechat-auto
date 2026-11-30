@@ -12,11 +12,29 @@ func runCLI() {
         guard let parsed = Int(raw), parsed > 0 else { fail("\(flag) needs a positive integer") }
         return parsed
     }
+    if has("--verbose") { verboseOn = true }
+    if has("--quiet") { verboseOn = false }
+    if has("--debug") { debugOn = true }
+    staffCount = intValue("--staff-count", default: 2)
 
-    guard let command = args.first else {
-        diag("usage: wechat <doctor|list-chats|open <name>|read|report|files|people|staff-files|latest|alert-report|brief|send-file|send>")
+    let valueFlags: Set<String> = ["--chat", "--days", "--date-days", "--eta-days", "--staff-count",
+                                   "--out", "--server", "--model", "--limit", "--timeout",
+                                   "--to", "--text", "--image", "--message", "--message-file"]
+    var positional: [String] = []
+    var i = 0
+    while i < args.count {
+        if args[i].hasPrefix("--") {
+            i += valueFlags.contains(args[i]) ? 2 : 1
+        } else {
+            positional.append(args[i])
+            i += 1
+        }
+    }
+    guard let command = positional.first else {
+        diag("usage: wechat [--verbose|--quiet|--debug|--staff-count N] <doctor|list-chats|open <name>|read|report|files|people|staff-files|latest|alert-report|brief|send-file|send>")
         exit(2)
     }
+    let tail = Array(positional.dropFirst())
 
     switch command {
     case "doctor":
@@ -24,7 +42,7 @@ func runCLI() {
     case "list-chats":
         cmdListChats()
     case "open":
-        guard let name = args.dropFirst().first else { fail("open needs a chat name") }
+        guard let name = tail.first else { fail("open needs a chat name") }
         cmdOpen(name: name)
     case "read":
         cmdRead(chat: value(for: "--chat"),
@@ -35,7 +53,7 @@ func runCLI() {
                 days: intValue("--days", default: 7),
                 limit: value(for: "--limit").flatMap { Int($0) })
     case "files":
-        let rest = Array(args.dropFirst())
+        let rest = tail
         let explicit = rest.filter {
             $0.lowercased().hasSuffix(".xlsx") || $0.lowercased().hasSuffix(".xls")
         }
@@ -49,7 +67,7 @@ func runCLI() {
         cmdStaffFiles(chat: value(for: "--chat") ?? "REPORT",
                       days: intValue("--days", default: 7))
     case "latest-file", "latest":
-        guard let worker = args.dropFirst().first else { fail("latest-file needs a worker name") }
+        guard let worker = tail.first else { fail("latest-file needs a worker name") }
         cmdLatestFile(worker: worker, chat: value(for: "--chat") ?? "REPORT",
                       days: intValue("--days", default: 7),
                       outDir: value(for: "--out") ?? "data/latest")
@@ -70,9 +88,11 @@ func runCLI() {
                  includeAll: has("--all"),
                  timeout: intValue("--timeout", default: 180))
     case "send-file":
-        guard let path = args.dropFirst().first else { fail("send-file needs an xlsx path") }
+        guard let path = tail.first else { fail("send-file needs an xlsx path") }
         cmdSendFile(path: path, recipients: sendFlagValues("--to", args),
-                    confirm: has("--confirm"), dryRun: has("--dry-run"))
+                    confirm: has("--confirm"), dryRun: has("--dry-run"),
+                    message: value(for: "--message"), messageFile: value(for: "--message-file"),
+                    noMessage: has("--no-message"))
     case "send":
         cmdSend(text: value(for: "--text"), imagePath: value(for: "--image"),
                 recipients: sendFlagValues("--to", args),

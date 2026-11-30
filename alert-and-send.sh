@@ -7,11 +7,12 @@ CHAT="REPORT"
 DAYS="7"
 DATE_DAYS="3"
 ETA_DAYS="10"
+STAFF_COUNT="2"
 OUT="data/alerts"
 CONFIRM="0"
 
 usage() {
-  printf 'usage: %s [--chat NAME] [--days N] [--date-days X] [--eta-days Y] [--out DIR] [--dry-run | --confirm]\n' "$0"
+  printf 'usage: %s [--chat NAME] [--days N] [--date-days X] [--eta-days Y] [--staff-count N] [--out DIR] [--dry-run | --confirm]\n' "$0"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -20,6 +21,7 @@ while [[ $# -gt 0 ]]; do
     --days) DAYS="$2"; shift 2 ;;
     --date-days) DATE_DAYS="$2"; shift 2 ;;
     --eta-days) ETA_DAYS="$2"; shift 2 ;;
+    --staff-count) STAFF_COUNT="$2"; shift 2 ;;
     --out) OUT="$2"; shift 2 ;;
     --confirm) CONFIRM="1"; shift ;;
     --dry-run) CONFIRM="0"; shift ;;
@@ -33,7 +35,7 @@ if [[ ! -x ./bin/wechat ]]; then
   exit 1
 fi
 
-report_json="$(./bin/wechat alert-report --chat "$CHAT" --days "$DAYS" --date-days "$DATE_DAYS" --eta-days "$ETA_DAYS" --out "$OUT")"
+report_json="$(./bin/wechat alert-report --chat "$CHAT" --days "$DAYS" --date-days "$DATE_DAYS" --eta-days "$ETA_DAYS" --staff-count "$STAFF_COUNT" --out "$OUT")"
 report_path="$(printf '%s\n' "$report_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["output"])')"
 
 if [[ "$CONFIRM" == "1" ]]; then

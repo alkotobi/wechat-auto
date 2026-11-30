@@ -6,7 +6,7 @@ BIN := bin/wechat
 all: build
 
 build:
-	$(SWIFT) -O main.swift alerts.swift send.swift group.swift dispatch.swift -o $(BIN)
+	$(SWIFT) -O main.swift alerts.swift send.swift group.swift files.swift dispatch.swift -o $(BIN)
 
 check: build
 	$(BIN) doctor

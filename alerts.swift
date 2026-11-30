@@ -8,9 +8,12 @@ struct LatestSource {
 }
 
 func latestSources(days: Int, chat: String) -> (chat: String, sources: [LatestSource], warnings: [String]) {
+    progress("finding latest staff files (target \(staffCount))")
     let win = ensureWindow()
     let target = openChat(name: chat, win: win)
-    let found = recentStaffFiles(in: collectMessages(win, maxScrolls: 120), days: days, chat: target)
+    let found = recentStaffFiles(in: collectMessages(win, maxScrolls: 120, stopForStaffFiles: true, chat: target), days: days, chat: target)
+    progress("staff file scan done: \(found.files.count) file(s)")
+    debug("staff workers found=\(staffNames(found.files).count)")
     guard let root = wechatFileRoot() else { fail("WeChat file storage not found") }
     var warnings: [String] = []
     var sources: [LatestSource] = []
@@ -34,8 +37,12 @@ func latestSources(days: Int, chat: String) -> (chat: String, sources: [LatestSo
                 bestURL = url; bestDate = date; bestIndex = index; bestTime = file.messageTime
             }
         }
-        if let url = bestURL { sources.append(LatestSource(worker: worker, url: url, fileDate: bestDate, messageTime: bestTime)) }
-        else { warnings.append("no dated file for worker \(worker)") }
+        if let url = bestURL {
+            sources.append(LatestSource(worker: worker, url: url, fileDate: bestDate, messageTime: bestTime))
+            progress("latest file selected for staff \(sources.count)/\(staffCount)")
+        } else {
+            warnings.append("no dated file for worker \(worker)")
+        }
     }
     return (target, sources, warnings)
 }
@@ -107,6 +114,45 @@ func alertHeaderColumns(_ row: [String]) -> (date: Int, eta: Int)? {
     return (date, eta)
 }
 
+func alertReasonDays(_ code: String, prefix: String) -> Int? {
+    guard code.hasPrefix(prefix), code.hasSuffix("_DAYS") else { return nil }
+    let start = code.index(code.startIndex, offsetBy: prefix.count)
+    let end = code.index(code.endIndex, offsetBy: -"_DAYS".count)
+    return start < end ? Int(code[start..<end]) : nil
+}
+
+func alertPlainReason(_ code: String) -> String {
+    if let n = alertReasonDays(code, prefix: "DATE_") { return "DATE is exactly \(n) days old" }
+    if let n = alertReasonDays(code, prefix: "ETA_WITHIN_") {
+        return "ETA is within the next \(n) days (today through day \(n))"
+    }
+    return code.split(separator: "_").joined(separator: " ").lowercased()
+}
+
+func alertPlainReasons(_ codes: String) -> String {
+    codes.split(separator: "+").map(String.init).map(alertPlainReason).joined(separator: " and ")
+}
+
+func alertInline(_ s: String) -> String {
+    s.components(separatedBy: .newlines).joined(separator: " ")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+func alertCell(_ row: [String], header: [String], named name: String) -> String {
+    guard let index = header.map(alertHeader).firstIndex(of: alertHeader(name)), index < row.count else { return "" }
+    return alertInline(row[index])
+}
+
+func alertBriefingLines(groupRef: String, task: String, who: String, age: Int?, left: Int?) -> [String] {
+    let ref = alertInline(groupRef).isEmpty ? "(no GROUP REF)" : alertInline(groupRef)
+    let work = task.isEmpty ? "(no task)" : task
+    let owner = who.isEmpty ? "(no owner)" : who
+    var lines: [String] = []
+    if let age { lines.append("⏰ the \(ref) is late by \(age) days task is \(work) should be done by \(owner)") }
+    if let left { lines.append("🚢 the \(ref) left \(left) days to ETA and we still in \(work) should be done by \(owner)") }
+    return lines
+}
+
 func writeAlertWorkbook(_ rows: [[String]], to url: URL) {
     let data = try! JSONSerialization.data(withJSONObject: rows, options: [])
     let json = String(data: data, encoding: .utf8)!
@@ -117,42 +163,74 @@ func cmdAlertReport(chat: String, sourceDays: Int, dateDays: Int, etaDays: Int, 
     let fm = FileManager.default
     let found = latestSources(days: sourceDays, chat: chat)
     guard !found.sources.isEmpty else { fail("no latest staff files found") }
+    progress("alert-report: \(found.sources.count) source file(s)")
     var warnings = found.warnings
+    let generated = dateString(Date())
     let today = Calendar.current.startOfDay(for: Date())
-    var outputRows: [[String]] = [["SOURCE_WORKER", "SOURCE_FILE", "REASON", "DATE_AGE_DAYS", "ETA_DAYS_LEFT"]]
+    var outputRows: [[String]] = [["SOURCE_WORKER", "SOURCE_FILE", "REASON", "WHY_SELECTED", "DATE_AGE_DAYS", "ETA_DAYS_LEFT"]]
     var counts: [String: Int] = [:]
+    var ruleCounts: [String: Int] = ["DATE": 0, "ETA": 0]
+    var briefingLines: [String] = []
     var sources: [[String: Any]] = []
     for source in found.sources {
         sources.append(["worker": source.worker, "file": source.url.lastPathComponent,
                         "fileDate": dateString(source.fileDate), "source": source.url.path,
                         "messageTime": source.messageTime])
+        progress("reading source sheet \(sources.count)/\(found.sources.count)")
         guard let sheet = alertSheetRows(source.url, warnings: &warnings), let columns = alertHeaderColumns(sheet.header) else { continue }
         let header = Array(sheet.header.prefix(20))
-        if outputRows[0].count == 5 { outputRows[0].append(contentsOf: header) }
+        if outputRows[0].count == 6 { outputRows[0].append(contentsOf: header) }
         for row in sheet.rows {
             let dateText = columns.date < row.count ? row[columns.date] : ""
             let etaText = columns.eta < row.count ? row[columns.eta] : ""
             let age = parseAlertDate(dateText).map { alertDayDiff($0, today) }
             let left = parseAlertDate(etaText).map { alertDayDiff(today, $0) }
             var reasons: [String] = []
-            if let age, age == dateDays { reasons.append("DATE_\(dateDays)_DAYS") }
-            if let left, left >= 0 && left <= etaDays { reasons.append("ETA_WITHIN_\(etaDays)_DAYS") }
+            var briefingAge: Int?
+            var briefingLeft: Int?
+            if let age, age == dateDays {
+                reasons.append("DATE_\(dateDays)_DAYS")
+                ruleCounts["DATE", default: 0] += 1
+                briefingAge = age
+            }
+            if let left, left >= 0 && left <= etaDays {
+                reasons.append("ETA_WITHIN_\(etaDays)_DAYS")
+                ruleCounts["ETA", default: 0] += 1
+                briefingLeft = left
+            }
             guard !reasons.isEmpty else { continue }
-            let base = [source.worker, source.url.lastPathComponent, reasons.joined(separator: "+"),
+            let groupRef = alertCell(row, header: sheet.header, named: "GROUP REF")
+            let task = alertCell(row, header: sheet.header, named: "TASK")
+            let who = alertCell(row, header: sheet.header, named: "WHO")
+            briefingLines.append(contentsOf: alertBriefingLines(groupRef: groupRef, task: task, who: who,
+                                                                age: briefingAge, left: briefingLeft))
+            let codes = reasons.joined(separator: "+")
+            let base = [source.worker, source.url.lastPathComponent, codes, alertPlainReasons(codes),
                         age.map { String($0) } ?? "", left.map { String($0) } ?? ""]
             outputRows.append(base + alertPaddedRow(row, header.count))
             counts[source.worker, default: 0] += 1
         }
+        let selected = counts[source.worker, default: 0]
+        progress("source \(sources.count)/\(found.sources.count) done: \(selected) row(s) selected")
     }
     let out = URL(fileURLWithPath: (outDir as NSString).expandingTildeInPath)
-        .appendingPathComponent("alert_report_\(String(dateString(Date()).prefix(10))).xlsx")
+        .appendingPathComponent("alert_report_\(String(generated.prefix(10))).xlsx")
     do {
         try fm.createDirectory(at: out.deletingLastPathComponent(), withIntermediateDirectories: true)
         if fm.fileExists(atPath: out.path) { try fm.removeItem(at: out) }
     } catch { fail("could not prepare alert report path: \(error)") }
+    progress("writing workbook with \(outputRows.count - 1) row(s)")
     writeAlertWorkbook(outputRows, to: out)
     guard fm.fileExists(atPath: out.path) else { fail("office-tool did not create \(out.path)") }
+    let message = briefingLines.joined(separator: "\n")
+    let messageURL = out.deletingPathExtension().appendingPathExtension("txt")
+    do {
+        if fm.fileExists(atPath: messageURL.path) { try fm.removeItem(at: messageURL) }
+        try message.write(to: messageURL, atomically: true, encoding: .utf8)
+    } catch { fail("could not write explanation text: \(error)") }
+    progress("briefing text written: \(briefingLines.count) line(s)")
     emit(["chat": found.chat, "sourceDays": sourceDays, "dateDays": dateDays, "etaDays": etaDays,
-          "generatedAt": dateString(Date()), "output": out.path, "rowCount": outputRows.count - 1,
-          "counts": counts, "sources": sources, "warnings": warnings] as [String: Any])
+          "generatedAt": generated, "output": out.path, "messagePath": messageURL.path,
+          "message": message, "briefingLines": briefingLines, "rowCount": outputRows.count - 1,
+          "counts": counts, "ruleCounts": ruleCounts, "sources": sources, "warnings": warnings] as [String: Any])
 }

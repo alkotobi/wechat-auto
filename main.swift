@@ -4,10 +4,19 @@ import Foundation
 
 let bundleID = "com.tencent.xinWeChat"
 
-let debugOn = ProcessInfo.processInfo.environment["WECHAT_DEBUG"] != nil
+let cliStart = Date()
+var debugOn = ProcessInfo.processInfo.environment["WECHAT_DEBUG"] != nil
+var verboseOn = ProcessInfo.processInfo.environment["WECHAT_QUIET"] == nil
+    || ProcessInfo.processInfo.environment["WECHAT_VERBOSE"] != nil
+var staffCount = 2
 
 func diag(_ s: String) {
     FileHandle.standardError.write(Data((s + "\n").utf8))
+}
+
+func progress(_ s: String) {
+    guard verboseOn else { return }
+    diag(String(format: "[%5.1fs] %@", Date().timeIntervalSince(cliStart), s))
 }
 
 func debug(_ s: String) {
@@ -68,6 +77,7 @@ func find(_ e: AXUIElement, _ role: String, _ title: String? = nil) -> AXUIEleme
 }
 
 func click(_ p: CGPoint) {
+    activateWeChat()
     CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: p, mouseButton: .left)?
         .post(tap: .cghidEventTap)
     usleep(60_000)
@@ -83,6 +93,7 @@ func scroll(_ p: CGPoint, _ amount: Int32) {
 }
 
 func key(_ code: CGKeyCode) {
+    activateWeChat()
     CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true)?.post(tap: .cghidEventTap)
     usleep(50_000)
     CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)?.post(tap: .cghidEventTap)
@@ -93,10 +104,30 @@ func center(_ e: AXUIElement) -> CGPoint {
     return CGPoint(x: p.x + s.width / 2, y: p.y + s.height / 2)
 }
 
+func settledCenter(_ e: AXUIElement) -> CGPoint {
+    var last = center(e)
+    for _ in 0..<5 {
+        usleep(100_000)
+        let now = center(e)
+        if abs(now.x - last.x) < 1 && abs(now.y - last.y) < 1 { return now }
+        last = now
+    }
+    return center(e)
+}
+
 // MARK: - Window management
 
 func wechatApp() -> NSRunningApplication? {
     NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == bundleID }
+}
+
+func activateWeChat() {
+    for _ in 0..<5 {
+        guard let app = wechatApp() else { return }
+        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundleID { return }
+        app.activate()
+        usleep(150_000)
+    }
 }
 
 func windowList() -> [AXUIElement] {
@@ -115,6 +146,7 @@ func onScreen(_ e: AXUIElement) -> Bool {
 func ensureWindow(openIfNeeded: Bool = true) -> AXUIElement {
     var wins = windowList()
     if wins.isEmpty && openIfNeeded {
+        progress("WeChat has no window; opening app")
         diag("WeChat has no window; opening it")
         let task = Process()
         task.launchPath = "/usr/bin/open"
@@ -138,8 +170,9 @@ func ensureWindow(openIfNeeded: Bool = true) -> AXUIElement {
         usleep(200_000)
     }
     AXUIElementPerformAction(win, kAXRaiseAction as CFString)
-    wechatApp()?.activate()
+    activateWeChat()
     usleep(600_000)
+    progress("WeChat window ready (on-screen, raised, activated)")
     return win
 }
 
@@ -193,9 +226,15 @@ func info(_ row: AXUIElement) -> ChatInfo {
 }
 
 func openChat(name: String, win: AXUIElement) -> String {
+    progress("open chat '\(name)'")
+    activateWeChat()
     let initial = composeTitle(win)
-    if initial == name || initial.hasPrefix(name) {
-        debug("chat already open: \(initial)")
+    func titleMatches(_ s: String) -> Bool {
+        s == name || s.caseInsensitiveCompare(name) == .orderedSame || s.lowercased().hasPrefix(name.lowercased())
+    }
+    if titleMatches(initial) {
+        progress("chat already open")
+        debug("chat already open")
         return initial
     }
     guard let list = find(win, "AXList", "Chats") else { fail("chat list not found") }
@@ -208,40 +247,69 @@ func openChat(name: String, win: AXUIElement) -> String {
     func candidates() -> [String] {
         realChatRows(list).map { chatName($0) }
     }
+    func rowSnapshot() -> Set<String> {
+        Set(realChatRows(list).map { str($0, kAXTitleAttribute) })
+    }
+    func clickRow(_ row: AXUIElement) {
+        let p = CGPoint(x: sp.x, y: settledCenter(row).y)
+        debug("clicking row '\(chatName(row))' at \(Int(p.x)),\(Int(p.y))")
+        click(p)
+    }
 
+    var topScrolls = 0
+    var stable = 0
+    var lastTop = rowSnapshot()
+    for _ in 0..<80 {
+        scroll(sp, 400)
+        usleep(80_000)
+        topScrolls += 1
+        let now = rowSnapshot()
+        if now == lastTop { stable += 1 } else { stable = 0; lastTop = now }
+        if stable >= 4 { break }
+    }
+    progress("sidebar at top after \(topScrolls) scroll(s)")
+    debug("sidebar at top, rows=\(realChatRows(list).count)")
+    usleep(200_000)
+
+    var clicked = false
     if let row = tryVisible() {
-        debug("found visible row \(chatName(row)) at \(center(row)), list \(sp)")
-        usleep(200_000)
-        click(center(row))
+        progress("chat visible at top")
+        usleep(300_000)
+        clickRow(tryVisible() ?? row)
+        clicked = true
     } else {
-        var found = false
-        search: for direction in [Int32(-400), Int32(400)] {
-            for step in 0..<120 {
-                scroll(sp, direction)
-                usleep(120_000)
-                if let row = tryVisible() {
-                    debug("found row \(chatName(row)) at \(center(row)) after \(step+1) scrolls of \(direction)")
-                    usleep(200_000)
-                    click(center(row))
-                    found = true
-                    break search
-                }
+        var scanned = 0
+        search: for _ in 0..<240 {
+            scroll(sp, -400)
+            usleep(100_000)
+            scanned += 1
+            if scanned % 20 == 0 { progress("scanning older chats: \(scanned) scroll(s), rows \(realChatRows(list).count)") }
+            if let row = tryVisible() {
+                progress("found chat after \(scanned) scan scroll(s)")
+                debug("found target row after \(scanned) scan scrolls")
+                usleep(300_000)
+                clickRow(tryVisible() ?? row)
+                clicked = true
+                break search
             }
         }
-        if !found { fail("chat '\(name)' not found in the visible chat list (examples: \(candidates().prefix(8)))") }
+        if !clicked { fail("chat '\(name)' not found after scanning from top (examples: \(candidates().prefix(8)))") }
     }
+
     var actual = ""
     for _ in 0..<3 {
         for _ in 0..<20 {
             usleep(200_000)
             actual = composeTitle(win)
-            if actual == name || actual.hasPrefix(name) { break }
+            if titleMatches(actual) { break }
         }
-        if actual == name || actual.hasPrefix(name) { break }
-        if let row = tryVisible() { click(center(row)) }
+        if titleMatches(actual) { break }
+        usleep(300_000)
+        if let row = tryVisible() { clickRow(row) }
     }
-    debug("compose after click: \(actual)")
-    if actual != name && !actual.hasPrefix(name) {
+    progress("compose verified")
+    debug("compose verified")
+    if !titleMatches(actual) {
         fail("opened chat '\(actual)' but expected '\(name)'")
     }
     return actual
@@ -259,13 +327,16 @@ func listChats(win: AXUIElement) -> [ChatInfo] {
         }
     }
     collect()
+    progress("listing chats: starting")
     for direction in [Int32(-400), Int32(400)] {
-        for _ in 0..<60 {
+        for step in 0..<60 {
             scroll(sp, direction)
             usleep(110_000)
             collect()
+            if step % 20 == 19 { progress("listing chats: \(seen.count) found") }
         }
     }
+    progress("listing chats: done, \(seen.count) found")
     return seen.values.sorted { $0.name < $1.name }
 }
 
@@ -389,10 +460,25 @@ struct Message {
     let text: String
 }
 
-func collectMessages(_ win: AXUIElement, maxScrolls: Int) -> [Message] {
+func staffWorkers(in records: [RawItem], chat: String) -> Set<String> {
+    var out: Set<String> = []
+    for r in records {
+        let lines = r.title.components(separatedBy: "\n")
+        guard lines.first == "File", lines.count > 1 else { continue }
+        let name = lines[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = name.lowercased()
+        guard lower.hasSuffix(".xlsx") || lower.hasSuffix(".xls") else { continue }
+        if let worker = staffPrefix(name, chat: chat) { out.insert(worker.lowercased()) }
+    }
+    return out
+}
+
+func collectMessages(_ win: AXUIElement, maxScrolls: Int, stopForStaffFiles: Bool = false, chat: String = "") -> [Message] {
     guard let list = find(win, "AXList", "Messages") else { fail("message list not found") }
     let lp = point(list), ls = size(list)
     let sp = CGPoint(x: lp.x + ls.width / 2, y: lp.y + ls.height / 2)
+    progress("collecting messages (up to \(maxScrolls) scrolls)")
+    activateWeChat()
 
     for _ in 0..<25 { scroll(sp, -600); usleep(15_000) }
     usleep(250_000)
@@ -405,17 +491,31 @@ func collectMessages(_ win: AXUIElement, maxScrolls: Int) -> [Message] {
         for x in xs where !records.contains(where: { $0.title == x.title }) { records.append(x) }
     }
     var stagnant = 0
+    var earlyStop = false
     for step in 1...maxScrolls {
         for _ in 0..<3 { scroll(sp, 200); usleep(20_000) }
         usleep(180_000)
         let before = records.count
         add(snap(step))
         if records.count == before { stagnant += 1 } else { stagnant = 0 }
+        if step % 10 == 0 {
+            progress("message scroll \(step)/\(maxScrolls): \(records.count) records")
+            debug("message scroll step=\(step), records=\(records.count), new=\(records.count - before)")
+        }
+        if stopForStaffFiles && staffWorkers(in: records, chat: chat).count >= staffCount {
+            earlyStop = true
+            progress("found latest file for \(staffCount) staff contact(s); stopping scan")
+            debug("early stop after \(step) scroll(s)")
+            break
+        }
         if stagnant >= 3 { break }
     }
-    for _ in 0..<60 { scroll(sp, -600); usleep(10_000) }
-    usleep(250_000)
-    add(snap(maxScrolls + 1))
+    if !earlyStop {
+        for _ in 0..<60 { scroll(sp, -600); usleep(10_000) }
+        usleep(250_000)
+        add(snap(maxScrolls + 1))
+    }
+    progress("message collection done: \(records.count) raw records")
 
     var best: [String: RawItem] = [:]
     for r in records {
@@ -428,7 +528,6 @@ func collectMessages(_ win: AXUIElement, maxScrolls: Int) -> [Message] {
         return a.y < b.y
     }
     debug("raw records=\(records.count) unique=\(ordered.count)")
-    for r in ordered { debug("  step=\(r.step) y=\(Int(r.y)) \(r.title.replacingOccurrences(of: "\n", with: " | "))") }
 
     var out: [Message] = []
     var currentLabel = ""
@@ -513,6 +612,7 @@ func officeToolPath() -> String {
 }
 
 func officeJSON(_ arguments: [String]) -> [String: Any]? {
+    progress("office-tool \(arguments.prefix(2).joined(separator: " "))")
     let p = Process()
     p.launchPath = officeToolPath()
     p.arguments = arguments
@@ -525,42 +625,6 @@ func officeJSON(_ arguments: [String]) -> [String: Any]? {
     guard let json = try? JSONSerialization.jsonObject(with: data),
           let obj = json as? [String: Any] else { return nil }
     return obj
-}
-
-func wechatFileRoot() -> URL? {
-    let home = FileManager.default.homeDirectoryForCurrentUser
-    return home.appendingPathComponent("Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files")
-}
-
-func fileNames(in messages: [Message]) -> [String] {
-    var out: [String] = []
-    for m in messages {
-        let lines = m.text.components(separatedBy: "\n")
-        guard lines.first == "File", lines.count > 1 else { continue }
-        let name = lines[1].trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = name.lowercased()
-        if lower.hasSuffix(".xlsx") || lower.hasSuffix(".xls") { out.append(name) }
-    }
-    return Array(Set(out)).sorted()
-}
-
-func resolveFile(name: String, under root: URL) -> URL? {
-    let fm = FileManager.default
-    let base = (name as NSString).deletingPathExtension
-    let ext = (name as NSString).pathExtension
-    guard let subs = try? fm.subpathsOfDirectory(atPath: root.path) else { return nil }
-    var hits: [(URL, Date)] = []
-    for sub in subs {
-        guard sub.contains("msg/file/") else { continue }
-        let fn = (sub as NSString).lastPathComponent
-        let exact = fn == name
-        let dedup = fn.hasPrefix(base + "(") && fn.hasSuffix(")." + ext)
-        guard exact || dedup else { continue }
-        let url = root.appendingPathComponent(sub)
-        let date = (try? fm.attributesOfItem(atPath: url.path)[.modificationDate] as? Date) ?? nil
-        hits.append((url, date ?? .distantPast))
-    }
-    return hits.sorted { $0.1 > $1.1 }.first?.0
 }
 
 func compactRows(_ rows: [[String]]) -> [[String]] {
@@ -622,75 +686,16 @@ func cmdFiles(chat: String, outDir: String, explicit: [String]) {
     emit(["chat": chat, "outputDir": out.path, "files": results] as [String: Any])
 }
 
-struct StaffFile {
-    let worker: String
-    let messageName: String
-    let messageTime: String
-}
-
-func staffPrefix(_ fileName: String, chat: String) -> String? {
-    let base = (fileName as NSString).deletingPathExtension
-    let token = base.components(separatedBy: CharacterSet.alphanumerics.inverted).first ?? ""
-    let lower = token.lowercased()
-    guard !token.isEmpty, lower != chat.lowercased() else { return nil }
-    let generic = ["report", "file", "files", "system", "bot", "wechat", "wecom", "group", "transfer"]
-    if generic.contains(lower) || lower.contains("system") || lower.contains("bot") { return nil }
-    return token
-}
-
-func recentStaffFiles(in messages: [Message], days: Int, chat: String) -> (cutoff: Date, files: [StaffFile]) {
-    let now = Date()
-    let cutoff = Calendar.current.date(byAdding: .day, value: -days, to: now)!
-    var seen: Set<String> = []
-    var out: [StaffFile] = []
-    for m in messages {
-        guard let d = m.date, d >= cutoff, d <= now.addingTimeInterval(3600) else { continue }
-        for name in fileNames(in: [m]) {
-            guard let worker = staffPrefix(name, chat: chat) else { continue }
-            let key = "\(worker.lowercased())|\(name.lowercased())"
-            guard seen.insert(key).inserted else { continue }
-            out.append(StaffFile(worker: worker, messageName: name, messageTime: m.timeLabel))
-        }
-    }
-    return (cutoff, out)
-}
-
-func staffNames(_ files: [StaffFile]) -> [String] {
-    var seen: Set<String> = []
-    return files.map { $0.worker }
-        .filter { seen.insert($0.lowercased()).inserted }
-        .sorted { $0.caseInsensitiveCompare($1) == .orderedAscending }
-}
-
-func safeFolderName(_ s: String) -> String {
-    let allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
-    let mapped = String(s.map { allowed.contains($0) ? $0 : "_" })
-    let out = mapped.trimmingCharacters(in: CharacterSet(charactersIn: "_-"))
-    return out.isEmpty ? "worker" : out
-}
-
 func dateString(_ d: Date) -> String {
     let df = DateFormatter()
     df.dateFormat = "yyyy-MM-dd HH:mm"
     return df.string(from: d)
 }
 
-func resetTempDir(cwd: URL) -> URL {
-    let fm = FileManager.default
-    guard fm.fileExists(atPath: cwd.appendingPathComponent("main.swift").path) else { fail("run this command from the wechat_auto project directory") }
-    let tmp = cwd.appendingPathComponent("tmp")
-    if (try? fm.destinationOfSymbolicLink(atPath: tmp.path)) != nil { fail("tmp directory is a symlink; refusing to delete it") }
-    do {
-        if fm.fileExists(atPath: tmp.path) { try fm.removeItem(at: tmp) }
-        try fm.createDirectory(at: tmp, withIntermediateDirectories: false)
-    } catch { fail("could not reset tmp directory: \(error)") }
-    return tmp
-}
-
 func cmdPeople(chat: String, days: Int) {
     let win = ensureWindow()
     let target = openChat(name: chat, win: win)
-    let found = recentStaffFiles(in: collectMessages(win, maxScrolls: 120), days: days, chat: target)
+    let found = recentStaffFiles(in: collectMessages(win, maxScrolls: 120, stopForStaffFiles: true, chat: target), days: days, chat: target)
     let names = staffNames(found.files)
     emit(["chat": target, "windowDays": days, "since": dateString(found.cutoff), "count": names.count, "people": names] as [String: Any])
 }
@@ -700,7 +705,7 @@ func cmdStaffFiles(chat: String, days: Int) {
     let tmp = resetTempDir(cwd: URL(fileURLWithPath: fm.currentDirectoryPath))
     let win = ensureWindow()
     let target = openChat(name: chat, win: win)
-    let found = recentStaffFiles(in: collectMessages(win, maxScrolls: 120), days: days, chat: target)
+    let found = recentStaffFiles(in: collectMessages(win, maxScrolls: 120, stopForStaffFiles: true, chat: target), days: days, chat: target)
     let names = staffNames(found.files)
     var folderByWorker: [String: String] = [:]
     var used: Set<String> = []
@@ -738,7 +743,7 @@ func cmdLatestFile(worker: String, chat: String, days: Int, outDir: String) {
     let fm = FileManager.default
     let win = ensureWindow()
     let target = openChat(name: chat, win: win)
-    let found = recentStaffFiles(in: collectMessages(win, maxScrolls: 120), days: days, chat: target)
+    let found = recentStaffFiles(in: collectMessages(win, maxScrolls: 120, stopForStaffFiles: true, chat: target), days: days, chat: target)
     let matches = found.files.filter { $0.worker.caseInsensitiveCompare(worker) == .orderedSame }
     guard !matches.isEmpty else { fail("worker '\(worker)' not found in last \(days) days") }
     guard let root = wechatFileRoot() else { fail("WeChat file storage not found") }
